@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Passenger.Client/Passenger.Client.csproj" />
+    <Project Path="src/Trip.Api/Trip.Api.csproj" />
+  </Folder>
+</Solution>
