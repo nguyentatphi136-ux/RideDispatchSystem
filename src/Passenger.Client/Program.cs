@@ -1,19 +1,48 @@
 ﻿using System.Net;
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.SignalR.Client;
 
-var apiBaseUrl = args.Length > 0 ? args[0] : "http://localhost:5050";
+var apiBaseUrl = (args.Length > 0 ? args[0] : Environment.GetEnvironmentVariable("TRIP_API_URL") ?? "http://localhost:5050").TrimEnd('/');
+
 using var http = new HttpClient { BaseAddress = new Uri(apiBaseUrl) };
 
-// Bước 1: Xem danh sách tài xế khả dụng
-var availableDrivers = await http.GetFromJsonAsync<List<DriverDto>>("/drivers/available");
-Console.WriteLine("=== 1. Tai xe kha dung ===");
-foreach (var d in availableDrivers ?? [])
-{
-    Console.WriteLine($"- [{d.Id}] {d.FullName} ({d.LicensePlate})");
-}
+// 1. Thiết lập kết nối SignalR kèm tự động kết nối lại
+await using var connection = new HubConnectionBuilder()
+    .WithUrl($"{apiBaseUrl}/hubs/trips")
+    .WithAutomaticReconnect()
+    .Build();
 
-// Bước 2: Hành khách U001 tạo yêu cầu đặt xe
-Console.WriteLine("\n=== 2. Dat chuyen xe moi ===");
+var completedSignal = new TaskCompletionSource();
+
+// 2. Đăng ký lắng nghe sự kiện cập nhật trạng thái chuyến xe
+connection.On<TripStatusMessage>("TripStatusChanged", message =>
+{
+    Console.WriteLine(
+        $"[SignalR] Chuyen {message.TripId} -> {message.Status} | Tai xe: {message.DriverId ?? "Chua co"} luc {message.UpdatedAt:HH:mm:ss}");
+
+    if (message.Status is "Completed" or "Cancelled")
+    {
+        completedSignal.TrySetResult();
+    }
+});
+
+// 3. Theo dõi vòng đời kết nối
+connection.Reconnecting += _ =>
+{
+    Console.WriteLine("[Lifecycle] Mat ket noi SignalR, dang thu ket noi lai...");
+    return Task.CompletedTask;
+};
+
+connection.Closed += _ =>
+{
+    Console.WriteLine("[Lifecycle] Ket noi SignalR da dong.");
+    return Task.CompletedTask;
+};
+
+await connection.StartAsync();
+Console.WriteLine($"Da ket noi SignalR toi {apiBaseUrl}/hubs/trips.\n");
+
+// 4. Gọi REST API tạo yêu cầu chuyến xe
 var createRequest = new CreateTripRequest(
     UserId: "U001",
     PickupLocation: "Dai hoc CNTT & TT (ICTU)",
@@ -27,54 +56,37 @@ if (createResponse.StatusCode != HttpStatusCode.Created)
 }
 
 var createdTrip = await createResponse.Content.ReadFromJsonAsync<TripDto>();
-Console.WriteLine($"Da tao chuyen: {createdTrip?.Id} | Trang thai: {createdTrip?.Status}");
-
-// Bước 3: Tra cứu chi tiết chuyến xe vừa tạo
-Console.WriteLine("\n=== 3. Tra cuu chi tiet chuyen ===");
-var detail = await http.GetFromJsonAsync<TripDto>($"/trips/{createdTrip?.Id}");
-Console.WriteLine($"Chuyen {detail?.Id}: {detail?.PickupLocation} -> {detail?.DropoffLocation}");
-
-// Bước 4: Cập nhật trạng thái sang Matched (tự động gán tài xế khả dụng)
-Console.WriteLine("\n=== 4. Cap nhat trang thai Matched ===");
-var patchResponse = await http.PatchAsJsonAsync(
-    $"/trips/{createdTrip?.Id}/status",
-    new UpdateTripStatusRequest("Matched"));
-
-if (patchResponse.IsSuccessStatusCode)
+if (createdTrip is null)
 {
-    var matchedTrip = await patchResponse.Content.ReadFromJsonAsync<TripDto>();
-    Console.WriteLine($"Trang thai moi: {matchedTrip?.Status} | Tai xe duoc gan: {matchedTrip?.DriverId}");
-}
-else
-{
-    await PrintApiErrorAsync(patchResponse);
+    Console.WriteLine("Khong doc duoc phan hoi tao chuyen.");
+    return;
 }
 
-// Bước 5: Tra cứu lịch sử chuyến xe của hành khách U001
-Console.WriteLine("\n=== 5. Lich su chuyen cua U001 ===");
-var history = await http.GetFromJsonAsync<List<TripDto>>("/users/U001/trips");
-foreach (var t in history ?? [])
+Console.WriteLine($"[REST] Da tao chuyen: {createdTrip.Id}");
+Console.WriteLine($"[REST] Trang thai ban dau: {createdTrip.Status}");
+
+// 5. Tham gia nhóm SignalR của chuyến xe vừa tạo
+await connection.InvokeAsync("WatchTrip", createdTrip.Id.ToString());
+Console.WriteLine("Dang cho thong bao dieu phoi theo thoi gian thuc...\n");
+
+// 6. Chờ đến khi nhận trạng thái Completed (tối đa 15 giây)
+var finished = await Task.WhenAny(completedSignal.Task, Task.Delay(TimeSpan.FromSeconds(15)));
+if (finished != completedSignal.Task)
 {
-    Console.WriteLine($"- {t.Id} | {t.Status} | Tai xe: {t.DriverId ?? "Chua co"}");
+    Console.WriteLine("Qua thoi gian cho thong bao Completed.");
 }
 
-// Bước 6: Cố tình gửi yêu cầu sai để kiểm tra xử lý lỗi 400 Bad Request
-Console.WriteLine("\n=== 6. Thu gui yeu cau loi (400 BadRequest) ===");
-var invalidResponse = await http.PostAsJsonAsync(
-    "/trips",
-    new CreateTripRequest("U001", "", ""));
-Console.WriteLine($"Ma trang thai: {(int)invalidResponse.StatusCode} {invalidResponse.StatusCode}");
-await PrintApiErrorAsync(invalidResponse);
+// 7. Gọi lại REST API để xác nhận trạng thái cuối cùng
+var latestTrip = await http.GetFromJsonAsync<TripDto>($"/trips/{createdTrip.Id}");
+Console.WriteLine($"\n[REST] Xac nhan trang thai cuoi: {latestTrip?.Status} | Tai xe: {latestTrip?.DriverId}");
 
 static async Task PrintApiErrorAsync(HttpResponseMessage response)
 {
     var error = await response.Content.ReadFromJsonAsync<ApiError>();
-    Console.WriteLine($"Loi [{error?.Code}]: {error?.Message}");
+    Console.WriteLine($"Loi {(int)response.StatusCode} [{error?.Code}]: {error?.Message}");
 }
 
-record DriverDto(string Id, string FullName, string LicensePlate, bool IsAvailable);
 record CreateTripRequest(string UserId, string PickupLocation, string DropoffLocation);
-record UpdateTripStatusRequest(string Status, string? DriverId = null);
 record TripDto(
     Guid Id,
     string UserId,
@@ -82,5 +94,11 @@ record TripDto(
     string PickupLocation,
     string DropoffLocation,
     string Status,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
+record TripStatusMessage(
+    Guid TripId,
+    string? DriverId,
+    string Status,
+    DateTimeOffset UpdatedAt);
 record ApiError(string Code, string Message);
