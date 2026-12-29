@@ -1,9 +1,21 @@
+using Grpc.Core;
+using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR;
+using RideDispatch.Grpc;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Đăng ký dịch vụ SignalR
 builder.Services.AddSignalR();
+
+// Đăng ký kênh và client gRPC nội bộ tới Dispatch.GrpcService
+var dispatchGrpcUrl = Environment.GetEnvironmentVariable("DISPATCH_GRPC_URL")
+    ?? builder.Configuration["Grpc:DispatchServiceUrl"]
+    ?? "http://localhost:5101";
+
+builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(dispatchGrpcUrl));
+builder.Services.AddSingleton(provider =>
+    new DispatchService.DispatchServiceClient(provider.GetRequiredService<GrpcChannel>()));
 
 var app = builder.Build();
 
@@ -56,7 +68,8 @@ app.MapGet("/", () => Results.Ok(new
 {
     service = "Trip.Api",
     status = "running",
-    graphqlEndpoint = "/graphql"
+    graphqlEndpoint = "/graphql",
+    dispatchEstimateEndpoint = "/dispatch/estimate"
 }));
 
 // 1. GET /drivers/available
@@ -69,9 +82,10 @@ app.MapGet("/drivers/available", () =>
     }
 });
 
-// 2. POST /trips - Tạo chuyến mới và kích hoạt luồng điều phối mô phỏng
+// 2. POST /trips - Tạo chuyến mới và kích hoạt luồng điều phối gọi gRPC nội bộ
 app.MapPost("/trips", (
     CreateTripRequest request,
+    DispatchService.DispatchServiceClient dispatchClient,
     IHubContext<TripHub> hubContext,
     ILogger<Program> logger) =>
 {
@@ -109,8 +123,8 @@ app.MapPost("/trips", (
 
     logger.LogInformation("Created trip {TripId} for user {UserId} with status Requested", trip.Id, trip.UserId);
 
-    // Mô phỏng Worker điều phối ở nền (chương sau sẽ tách sang RabbitMQ + Matching Worker)
-    _ = SimulateDispatchAsync(trip.Id, trips, drivers, dataLock, hubContext, logger);
+    // Kích hoạt điều phối nền gọi Dispatch.GrpcService để ghép tài xế qua gRPC
+    _ = SimulateDispatchAsync(trip.Id, trips, drivers, dataLock, dispatchClient, hubContext, logger);
 
     return Results.Created($"/trips/{trip.Id}", trip);
 });
@@ -192,6 +206,43 @@ app.MapPost("/graphql", (GraphqlRequest request) =>
         : Results.Ok(response);
 });
 
+// 7. POST /dispatch/estimate - REST biên ngoài gọi đồng bộ sang Dispatch.GrpcService (gRPC nội bộ)
+app.MapPost("/dispatch/estimate", async (
+    EstimateTripHttpRequest request,
+    DispatchService.DispatchServiceClient dispatchClient,
+    HttpContext httpContext,
+    ILogger<Program> logger) =>
+{
+    try
+    {
+        var reply = await dispatchClient.EstimateTripAsync(
+            new EstimateTripRequest
+            {
+                PickupLocation = request.PickupLocation ?? string.Empty,
+                DropoffLocation = request.DropoffLocation ?? string.Empty
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5),
+            cancellationToken: httpContext.RequestAborted);
+
+        return Results.Ok(new EstimateTripHttpResponse(
+            reply.DistanceKm,
+            reply.EstimatedFareVnd,
+            reply.EtaMinutes,
+            reply.Estimator));
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.InvalidArgument)
+    {
+        return Results.BadRequest(new ApiError("INVALID_ESTIMATE_REQUEST", ex.Status.Detail));
+    }
+    catch (RpcException ex)
+    {
+        logger.LogError(ex, "gRPC EstimateTrip failed with status {StatusCode}", ex.StatusCode);
+        return Results.Json(
+            new ApiError("GRPC_DISPATCH_UNAVAILABLE", $"Loi goi dich vu gRPC ({ex.StatusCode}): {ex.Status.Detail}"),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+});
+
 // Ánh xạ SignalR Hub
 app.MapHub<TripHub>("/hubs/trips");
 
@@ -204,32 +255,84 @@ static async Task SimulateDispatchAsync(
     List<TripDto> trips,
     List<DriverDto> drivers,
     object dataLock,
+    DispatchService.DispatchServiceClient dispatchClient,
     IHubContext<TripHub> hubContext,
     ILogger logger)
 {
     // Đợi 1.5s để client kịp gọi WatchTrip và mô phỏng thời gian tìm tài xế
     await Task.Delay(TimeSpan.FromSeconds(1.5));
-    await UpdateAndNotifyAsync(tripId, "Matched", trips, drivers, dataLock, hubContext, logger);
+
+    MatchDriverRequest? matchRequest;
+    lock (dataLock)
+    {
+        var currentTrip = trips.FirstOrDefault(t => t.Id == tripId);
+        if (currentTrip is null || currentTrip.Status != "Requested")
+        {
+            return;
+        }
+
+        matchRequest = new MatchDriverRequest
+        {
+            TripId = currentTrip.Id.ToString(),
+            UserId = currentTrip.UserId,
+            PickupLocation = currentTrip.PickupLocation,
+            DropoffLocation = currentTrip.DropoffLocation
+        };
+
+        foreach (var driver in drivers.Where(d => d.IsAvailable))
+        {
+            matchRequest.AvailableDrivers.Add(new AvailableDriverInfo
+            {
+                DriverId = driver.Id,
+                FullName = driver.FullName,
+                LicensePlate = driver.LicensePlate
+            });
+        }
+    }
+
+    MatchDriverReply matchReply;
+    try
+    {
+        matchReply = await dispatchClient.MatchDriverAsync(
+            matchRequest,
+            deadline: DateTime.UtcNow.AddSeconds(5));
+
+        logger.LogInformation(
+            "gRPC {Dispatcher} matched Trip {TripId} -> Driver {DriverId} ({Plate}), Fare={Fare} VND, ETA={Eta} min",
+            matchReply.Dispatcher, tripId, matchReply.DriverId, matchReply.LicensePlate,
+            matchReply.EstimatedFareVnd, matchReply.EtaMinutes);
+    }
+    catch (RpcException ex)
+    {
+        logger.LogWarning(ex,
+            "gRPC MatchDriver failed for Trip {TripId} ({StatusCode}: {Detail}). Cancelling trip.",
+            tripId, ex.StatusCode, ex.Status.Detail);
+        await UpdateAndNotifyAsync(tripId, "Cancelled", null, trips, drivers, dataLock, hubContext, logger);
+        return;
+    }
+
+    await UpdateAndNotifyAsync(tripId, "Matched", matchReply.DriverId, trips, drivers, dataLock, hubContext, logger);
 
     // Đợi 2s mô phỏng tài xế đón khách và bắt đầu chuyến
     await Task.Delay(TimeSpan.FromSeconds(2));
-    await UpdateAndNotifyAsync(tripId, "InProgress", trips, drivers, dataLock, hubContext, logger);
+    await UpdateAndNotifyAsync(tripId, "InProgress", null, trips, drivers, dataLock, hubContext, logger);
 
     // Đợi 2s mô phỏng hoàn thành chuyến
     await Task.Delay(TimeSpan.FromSeconds(2));
-    await UpdateAndNotifyAsync(tripId, "Completed", trips, drivers, dataLock, hubContext, logger);
+    await UpdateAndNotifyAsync(tripId, "Completed", null, trips, drivers, dataLock, hubContext, logger);
 }
 
 static async Task UpdateAndNotifyAsync(
     Guid tripId,
     string status,
+    string? requestedDriverId,
     List<TripDto> trips,
     List<DriverDto> drivers,
     object dataLock,
     IHubContext<TripHub> hubContext,
     ILogger logger)
 {
-    var (updatedTrip, error) = TryUpdateTripStatus(tripId, status, null, trips, drivers, dataLock);
+    var (updatedTrip, error) = TryUpdateTripStatus(tripId, status, requestedDriverId, trips, drivers, dataLock);
     if (error is not null || updatedTrip is null)
     {
         logger.LogWarning("Skip status update {Status} for trip {TripId}: {Reason}", status, tripId, error?.Message);
@@ -331,6 +434,8 @@ static class TripGroups
 record PassengerDto(string Id, string FullName);
 record DriverDto(string Id, string FullName, string LicensePlate, bool IsAvailable);
 record CreateTripRequest(string UserId, string PickupLocation, string DropoffLocation);
+record EstimateTripHttpRequest(string? PickupLocation, string? DropoffLocation);
+record EstimateTripHttpResponse(double DistanceKm, int EstimatedFareVnd, int EtaMinutes, string Estimator);
 record UpdateTripStatusRequest(string Status, string? DriverId = null);
 record TripDto(
     Guid Id,
