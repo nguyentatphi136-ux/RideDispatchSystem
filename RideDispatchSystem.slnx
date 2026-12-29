@@ -2,5 +2,6 @@
   <Folder Name="/src/">
     <Project Path="src/Passenger.Client/Passenger.Client.csproj" />
     <Project Path="src/Trip.Api/Trip.Api.csproj" />
+    <Project Path="src/Trip.GraphqlClient/Trip.GraphqlClient.csproj" />
   </Folder>
 </Solution>

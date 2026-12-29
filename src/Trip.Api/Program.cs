@@ -23,7 +23,28 @@ var drivers = new List<DriverDto>
     new("D003", "Tai xe Tuan", "20A-999.99", false)
 };
 
-var trips = new List<TripDto>();
+var seedNow = DateTimeOffset.UtcNow;
+var trips = new List<TripDto>
+{
+    new(
+        Id: Guid.Parse("11111111-1111-1111-1111-111111111111"),
+        UserId: "U001",
+        DriverId: "D001",
+        PickupLocation: "Cho Thai Nguyen",
+        DropoffLocation: "Benh vien Trung uong Thai Nguyen",
+        Status: "Completed",
+        CreatedAt: seedNow.AddMinutes(-35),
+        UpdatedAt: seedNow.AddMinutes(-15)),
+    new(
+        Id: Guid.Parse("22222222-2222-2222-2222-222222222222"),
+        UserId: "U002",
+        DriverId: "D003",
+        PickupLocation: "Ga Thai Nguyen",
+        DropoffLocation: "Dai hoc Su pham Thai Nguyen",
+        Status: "InProgress",
+        CreatedAt: seedNow.AddMinutes(-10),
+        UpdatedAt: seedNow.AddMinutes(-5))
+};
 
 var validStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 {
@@ -34,7 +55,8 @@ var validStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Trip.Api",
-    status = "running"
+    status = "running",
+    graphqlEndpoint = "/graphql"
 }));
 
 // 1. GET /drivers/available
@@ -154,6 +176,20 @@ app.MapPatch("/trips/{id:guid}/status", async (
 
     await NotifyTripStatusChangedAsync(updatedTrip, hubContext);
     return Results.Ok(updatedTrip);
+});
+
+// 6. POST /graphql - Điểm cuối GraphQL chọn trường linh hoạt cho máy khách
+app.MapPost("/graphql", (GraphqlRequest request) =>
+{
+    GraphqlResponse response;
+    lock (dataLock)
+    {
+        response = TripGraphqlExecutor.Execute(request.Query, trips, passengers, drivers);
+    }
+
+    return response.HasErrors
+        ? Results.BadRequest(response)
+        : Results.Ok(response);
 });
 
 // Ánh xạ SignalR Hub
