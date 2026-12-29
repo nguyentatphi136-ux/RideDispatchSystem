@@ -25,6 +25,13 @@ await channel.QueueDeclareAsync(
     autoDelete: false,
     arguments: null);
 
+await channel.ExchangeDeclareAsync(
+    exchange: MessagingNames.TripEventsExchange,
+    type: ExchangeType.Topic,
+    durable: true,
+    autoDelete: false,
+    arguments: null);
+
 // Giới hạn mỗi worker chỉ nhận 1 job chưa ACK tại một thời điểm (cạnh tranh công bằng)
 await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false);
 
@@ -61,9 +68,29 @@ consumer.ReceivedAsync += async (_, eventArgs) =>
     var processingDelayMs = job.Priority >= 2 ? 1000 : 2000;
     await Task.Delay(processingDelayMs);
 
-    var assignedDriver = SelectDriver(job.Priority);
+    var (driverId, driverName, licensePlate) = SelectDriver(job.Priority);
+    var (estimatedFareVnd, etaMinutes) = CalculateEstimate(job.PickupLocation, job.DropoffLocation);
+
+    var matchedEvent = new TripMatchedEvent(
+        EventId: Guid.NewGuid().ToString("N"),
+        EventType: MessagingNames.TripMatchedRoutingKey,
+        Version: "1.0",
+        TripId: job.TripId,
+        UserId: job.UserId,
+        DriverId: driverId,
+        DriverName: driverName,
+        LicensePlate: licensePlate,
+        EstimatedFareVnd: estimatedFareVnd,
+        EtaMinutes: etaMinutes,
+        Status: "Matched",
+        MatchedAt: DateTimeOffset.UtcNow);
+
+    // Phát sự kiện lên Topic Exchange trước khi ACK job để tránh mất sự kiện khi gặp lỗi giữa chừng
+    await PublishTripMatchedEventAsync(channel, matchedEvent);
+
     Console.WriteLine(
-        $"[pid={Environment.ProcessId}] Hoan tat ghep Trip={job.TripId} -> Tai xe={assignedDriver}");
+        $"[pid={Environment.ProcessId}] Hoan tat ghep Trip={job.TripId} -> Tai xe={driverId} ({licensePlate}). " +
+        $"Da phat event {MessagingNames.TripMatchedRoutingKey} (EventId={matchedEvent.EventId}).");
 
     await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false);
 };
@@ -74,9 +101,41 @@ await channel.BasicConsumeAsync(
     consumer: consumer);
 
 Console.WriteLine(
-    $"[pid={Environment.ProcessId}] Matching.Worker dang lang nghe hang doi '{MessagingNames.DispatchQueue}' tai '{rabbitMqHostName}'.");
+    $"[pid={Environment.ProcessId}] Matching.Worker dang lang nghe '{MessagingNames.DispatchQueue}' " +
+    $"va se phat event len exchange '{MessagingNames.TripEventsExchange}' tai '{rabbitMqHostName}'.");
 Console.WriteLine("Nhan Ctrl+C de dung worker.");
 
 await Task.Delay(Timeout.InfiniteTimeSpan);
 
-static string SelectDriver(int priority) => priority >= 2 ? "D002 (Uu tien)" : "D001";
+static async Task PublishTripMatchedEventAsync(IChannel channel, TripMatchedEvent matchedEvent)
+{
+    var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(matchedEvent));
+    var properties = new BasicProperties
+    {
+        ContentType = "application/json",
+        MessageId = matchedEvent.EventId,
+        Type = nameof(TripMatchedEvent),
+        Persistent = true
+    };
+
+    await channel.BasicPublishAsync(
+        exchange: MessagingNames.TripEventsExchange,
+        routingKey: MessagingNames.TripMatchedRoutingKey,
+        mandatory: false,
+        basicProperties: properties,
+        body: body);
+}
+
+static (string DriverId, string DriverName, string LicensePlate) SelectDriver(int priority) =>
+    priority >= 2
+        ? ("D002", "Tai xe Hung (Uu tien)", "20A-678.90")
+        : ("D001", "Tai xe Minh", "20A-123.45");
+
+static (int EstimatedFareVnd, int EtaMinutes) CalculateEstimate(string pickupLocation, string dropoffLocation)
+{
+    var seed = pickupLocation.Trim().Length + dropoffLocation.Trim().Length;
+    var distanceKm = Math.Round(2.0 + (seed % 12) * 0.7, 1);
+    var estimatedFareVnd = 12000 + (int)(distanceKm * 11000);
+    var etaMinutes = Math.Max(3, (int)Math.Ceiling(distanceKm * 2.2));
+    return (estimatedFareVnd, etaMinutes);
+}
