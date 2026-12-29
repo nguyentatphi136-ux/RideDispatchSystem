@@ -1,7 +1,9 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Dispatch.GrpcService/Dispatch.GrpcService.csproj" />
+    <Project Path="src/Matching.Worker/Matching.Worker.csproj" />
     <Project Path="src/Passenger.Client/Passenger.Client.csproj" />
+    <Project Path="src/RideDispatch.Contracts/RideDispatch.Contracts.csproj" />
     <Project Path="src/Trip.Api/Trip.Api.csproj" />
     <Project Path="src/Trip.GraphqlClient/Trip.GraphqlClient.csproj" />
   </Folder>

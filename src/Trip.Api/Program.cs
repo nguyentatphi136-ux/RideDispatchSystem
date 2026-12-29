@@ -1,12 +1,16 @@
 using Grpc.Core;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR;
+using RideDispatch.Contracts;
 using RideDispatch.Grpc;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Đăng ký dịch vụ SignalR
 builder.Services.AddSignalR();
+
+// Đăng ký publisher RabbitMQ dùng kết nối dài hạn
+builder.Services.AddSingleton<RabbitMqDispatchPublisher>();
 
 // Đăng ký kênh và client gRPC nội bộ tới Dispatch.GrpcService
 var dispatchGrpcUrl = Environment.GetEnvironmentVariable("DISPATCH_GRPC_URL")
@@ -60,7 +64,7 @@ var trips = new List<TripDto>
 
 var validStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 {
-    "Requested", "Matched", "InProgress", "Completed", "Cancelled"
+    "Requested", "Processing", "Matched", "InProgress", "Completed", "Cancelled"
 };
 
 // Health check
@@ -69,7 +73,8 @@ app.MapGet("/", () => Results.Ok(new
     service = "Trip.Api",
     status = "running",
     graphqlEndpoint = "/graphql",
-    dispatchEstimateEndpoint = "/dispatch/estimate"
+    dispatchEstimateEndpoint = "/dispatch/estimate",
+    dispatchJobsEndpoint = "/dispatch/jobs"
 }));
 
 // 1. GET /drivers/available
@@ -241,6 +246,80 @@ app.MapPost("/dispatch/estimate", async (
             new ApiError("GRPC_DISPATCH_UNAVAILABLE", $"Loi goi dich vu gRPC ({ex.StatusCode}): {ex.Status.Detail}"),
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
+});
+
+// 8. POST /dispatch/jobs - Đưa công việc ghép tài xế vào hàng đợi RabbitMQ và trả về 202 Accepted
+app.MapPost("/dispatch/jobs", async (
+    CreateDispatchJobRequest request,
+    RabbitMqDispatchPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken cancellationToken) =>
+{
+    if (string.IsNullOrWhiteSpace(request.UserId) ||
+        string.IsNullOrWhiteSpace(request.PickupLocation) ||
+        string.IsNullOrWhiteSpace(request.DropoffLocation))
+    {
+        return Results.BadRequest(new ApiError(
+            "INVALID_DISPATCH_JOB",
+            "Thieu ma hanh khach, diem don hoac diem den."));
+    }
+
+    TripDto trip;
+    lock (dataLock)
+    {
+        var userExists = passengers.Any(p => p.Id == request.UserId.Trim());
+        if (!userExists)
+        {
+            return Results.NotFound(new ApiError("USER_NOT_FOUND", "Khong tim thay hanh khach."));
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        trip = new TripDto(
+            Id: Guid.NewGuid(),
+            UserId: request.UserId.Trim(),
+            DriverId: null,
+            PickupLocation: request.PickupLocation.Trim(),
+            DropoffLocation: request.DropoffLocation.Trim(),
+            Status: "Processing",
+            CreatedAt: now,
+            UpdatedAt: now);
+
+        trips.Add(trip);
+    }
+
+    var job = new DispatchJobMessage(
+        TripId: trip.Id,
+        UserId: trip.UserId,
+        PickupLocation: trip.PickupLocation,
+        DropoffLocation: trip.DropoffLocation,
+        Priority: request.Priority <= 0 ? 1 : request.Priority,
+        RequestedAt: trip.CreatedAt);
+
+    try
+    {
+        await publisher.PublishAsync(job, cancellationToken);
+    }
+    catch (Exception ex)
+    {
+        lock (dataLock)
+        {
+            trips.RemoveAll(t => t.Id == trip.Id);
+        }
+
+        logger.LogError(ex, "Failed to publish dispatch job for Trip {TripId} to RabbitMQ", trip.Id);
+        return Results.Json(
+            new ApiError("RABBITMQ_UNAVAILABLE", "Khong the ket noi RabbitMQ de dua job vao hang doi."),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    logger.LogInformation(
+        "Queued dispatch job for Trip {TripId} (Priority={Priority}) to {Queue}",
+        trip.Id, job.Priority, MessagingNames.DispatchQueue);
+
+    var statusUrl = $"/trips/{trip.Id}";
+    return Results.Accepted(
+        statusUrl,
+        new DispatchJobAcceptedResponse(trip.Id, "Processing", statusUrl, MessagingNames.DispatchQueue));
 });
 
 // Ánh xạ SignalR Hub
